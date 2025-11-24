@@ -44,7 +44,7 @@ public class AuthService {
 
         userRepository.save(user);
     }
-
+    //creates a token login
     public TokenPair login(LoginRequest request) {
         Authentication authentication = authenticationManager.authenticate(
                 new UsernamePasswordAuthenticationToken(request.getEmail(), request.getPassword())
