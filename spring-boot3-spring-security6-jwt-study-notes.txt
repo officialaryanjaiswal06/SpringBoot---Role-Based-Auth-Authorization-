@@ -1,0 +1,472 @@
+Spring Boot 3 + Spring Security 6 - JWT Authentication & Authorization
+Study Notes (based on: "Spring Boot 3 + Spring Security 6 - JWT Authentication and Authorisation [NEW] [2023]")
+
+============================================================
+0. How to Use These Notes
+============================================================
+- These notes are structured to mirror the flow of the video while going deeper into the underlying concepts.
+- Read sections 1–3 to get the big picture, then follow sections 4–10 when you are coding along.
+- Use the headings as checkpoints while you build your own project.
+
+Outline:
+1. Big Picture: What You Are Building
+2. Core Security Concepts
+3. Architecture Overview in Spring Security 6
+4. Project & Database Setup (Spring Boot + Postgres)
+5. Domain Model: User, Role, and Persistence
+6. JWT Fundamentals
+7. Implementing the JWT Service
+8. Implementing the JWT Authentication Filter
+9. Security Configuration (SecurityFilterChain & Beans)
+10. Authentication & Registration Flow (Controller & Service)
+11. Testing the Flow with Postman
+12. Common Pitfalls and Debugging Tips
+13. Next Steps and Extensions
+
+============================================================
+1. Big Picture: What You Are Building
+============================================================
+Goal:
+- Build a Spring Boot 3 REST API secured with Spring Security 6.
+- Use JWT (JSON Web Tokens) for stateless authentication and authorization.
+- Store users in a Postgres database via Spring Data JPA.
+- Expose endpoints for:
+  - Registering a new user.
+  - Authenticating an existing user (login) and returning a JWT.
+  - Accessing secured endpoints that require a valid JWT.
+
+Motivation for JWT-based security:
+- Traditional session-based auth stores session state on the server (e.g., in memory or Redis).
+- JWT-based auth is stateless:
+  - Server issues a signed token that the client stores (usually in memory or local storage).
+  - On each request, the client sends the token in the Authorization header.
+  - Server verifies the token signature and extracts user identity/roles from it.
+- Benefits:
+  - Easier horizontal scaling (no shared server session state).
+  - Works naturally for microservices and APIs.
+
+High-level flow:
+1) User registers or logs in with email + password.
+2) Server validates credentials against the database.
+3) Server generates a signed JWT containing the user’s identity (and optionally roles/claims).
+4) Client stores the token and sends it in `Authorization: Bearer <token>` header.
+5) A custom JWT filter intercepts requests:
+   - Extracts and validates the token.
+   - If valid, builds an Authentication object and stores it in the SecurityContext.
+6) Spring Security uses the Authentication information to decide whether to allow access.
+
+============================================================
+2. Core Security Concepts
+============================================================
+2.1 Authentication vs Authorization
+- Authentication = "Who are you?"
+  - Verifying identity (e.g., email + password).
+- Authorization = "What are you allowed to do?"
+  - Once identity is known, checking permissions/roles.
+- In this project:
+  - Authentication happens when you log in (or register and immediately receive a token).
+  - Authorization happens on each request to protected endpoints, based on the JWT and user roles.
+
+2.2 Stateless Authentication with JWT
+- Stateless means the server does not keep per-user session data.
+- All necessary information to identify the user and validate access is inside the JWT itself.
+- Server only needs a secret key to verify the token’s signature.
+- Consequence: if you want to revoke tokens, you need extra mechanisms (e.g., token blacklist, versioning, or short-lived access tokens + refresh tokens).
+
+2.3 Structure of a JWT
+A JWT has three parts, separated by dots:
+1) Header
+   - JSON describing the token type and signing algorithm.
+   - Example: `{ "alg": "HS256", "typ": "JWT" }`.
+2) Payload (Claims)
+   - JSON with information (claims) about the user and token.
+   - Examples:
+     - `sub` (subject) = user identifier (e.g., email).
+     - `iat` (issued at), `exp` (expiration).
+     - Custom claims such as `role` or `scope`.
+3) Signature
+   - Calculated using the header, payload, and secret key.
+   - Ensures the token hasn’t been tampered with.
+
+Types of claims:
+- Registered claims: standard names like `sub`, `iat`, `exp`, `iss`, `aud`.
+- Public claims: agreed-upon names across systems.
+- Private claims: custom to your app (e.g., `role`, `permissions`).
+
+============================================================
+3. Architecture Overview in Spring Security 6
+============================================================
+Key Spring Security components used in the video:
+
+- SecurityFilterChain
+  - A bean that defines how HTTP security is configured.
+  - Replaces the older `WebSecurityConfigurerAdapter` approach.
+  - You configure:
+    - Which endpoints are secured or public.
+    - Session management (STATELESS).
+    - Filters (e.g., your JWT filter) and their order.
+
+- AuthenticationManager
+  - Orchestrates authentication.
+  - Given credentials (e.g., username/password), delegates to an AuthenticationProvider.
+
+- AuthenticationProvider (DAO Authentication Provider)
+  - Uses a `UserDetailsService` and `PasswordEncoder` to verify user credentials.
+
+- UserDetails and UserDetailsService
+  - `UserDetails` is a Spring Security interface representing the authenticated user.
+  - `UserDetailsService` loads user data by username (in this case, email) from the database.
+
+- PasswordEncoder
+  - Encodes and verifies passwords (e.g., BCryptPasswordEncoder).
+  - You NEVER store plaintext passwords.
+
+- Filters (including OncePerRequestFilter)
+  - Security in Spring is largely filter-based.
+  - You implement a custom filter extending `OncePerRequestFilter` to:
+    - Extract the JWT from the request.
+    - Validate it.
+    - Populate the SecurityContext if valid.
+
+- SecurityContext and SecurityContextHolder
+  - The SecurityContext stores the current Authentication object for the request.
+  - `SecurityContextHolder` is a static holder from which security-aware code can retrieve the Authentication.
+
+============================================================
+4. Project & Database Setup (Spring Boot + Postgres)
+============================================================
+Core dependencies typically used (Maven/Gradle):
+- spring-boot-starter-web          (REST controllers)
+- spring-boot-starter-security     (Spring Security 6)
+- spring-boot-starter-data-jpa     (JPA/Hibernate)
+- postgresql                       (JDBC driver)
+- lombok                           (to reduce boilerplate)
+- JJWT (io.jsonwebtoken)
+  - jjwt-api
+  - jjwt-impl
+  - jjwt-jackson
+
+Database configuration (application.yml conceptually):
+- URL: jdbc:postgresql://localhost:5432/<db_name>
+- Username/password: Postgres credentials
+- Hibernate settings like `ddl-auto=update` (for dev only) to auto-create tables.
+
+Key learning points:
+- Make sure the application can actually connect to Postgres before adding security.
+- Use a dedicated database/schema for this project.
+- Use strong, non-default passwords even in local dev.
+
+============================================================
+5. Domain Model: User, Role, and Persistence
+============================================================
+5.1 Designing the User entity
+Typical fields:
+- `id` (primary key)
+- `firstname`
+- `lastname`
+- `email` (unique, used as username)
+- `password` (BCrypt hashed)
+- `role` (enum representing the role, e.g., USER, ADMIN)
+
+Key ideas:
+- Annotate with `@Entity` to make it a JPA entity.
+- Map to a table (e.g., `users`).
+- Mark email as unique using `@Column(unique = true)` or a unique constraint.
+
+5.2 Role enum and authorities
+- You often define an enum `Role` with values like `USER`, `ADMIN`.
+- Internally, Spring Security works with `GrantedAuthority` objects.
+- Common pattern:
+  - For a given Role, map it to a single `SimpleGrantedAuthority("ROLE_" + role.name())`.
+  - This makes Spring’s `hasRole("USER")` and `hasAuthority("ROLE_USER")` checks work.
+
+5.3 Implementing UserDetails on the User entity
+- Instead of using Spring’s built-in `User` class, the video extends the domain User to implement `UserDetails`.
+- Methods you implement/override:
+  - `getAuthorities()`
+    - Return a collection of authorities derived from the role enum.
+  - `getPassword()` and `getUsername()`
+    - Use the entity’s `password` and `email`.
+  - `isAccountNonExpired()`, `isAccountNonLocked()`, `isCredentialsNonExpired()`, `isEnabled()`
+    - Return `true` for a simple setup, or wire to fields if you need advanced control.
+
+5.4 UserRepository
+- Extend `JpaRepository<User, Integer>`.
+- Define a method like `Optional<User> findByEmail(String email);`.
+- This repository is used by both the JWT filter and the authentication service to look up users.
+
+============================================================
+6. JWT Fundamentals (Deep Dive)
+============================================================
+6.1 Why sign JWTs?
+- Anyone can base64-decode the header and payload of a JWT.
+- Security relies on the signature:
+  - Only the server (who knows the secret key) can generate a valid signature.
+  - When a request comes in with a token, the server recomputes the signature and compares.
+  - If they match, the token is authentic and unmodified.
+
+6.2 Choosing a signing algorithm and key
+- HMAC with SHA-256 (HS256) is commonly used with a shared secret.
+- The secret must be:
+  - Long enough (at least 256 bits for HS256).
+  - Random and never checked into version control.
+- Typical practice:
+  - Generate a random 256-bit (or longer) string.
+  - Store it as an environment variable or in a secure config store.
+
+6.3 Token lifetime
+- `exp` claim defines when the token expires.
+- Shorter lifetimes increase security but reduce convenience.
+- Common patterns:
+  - Short-lived access token (e.g., 15 minutes).
+  - Longer-lived refresh token (e.g., days) stored more securely.
+
+6.4 What to store in the JWT
+- Always store minimal information:
+  - `sub` (subject): user identifier.
+  - `iat`, `exp`: standard metadata.
+  - Possibly `role` or a small set of permissions.
+- Do NOT store secrets or sensitive PII in the token payload.
+
+============================================================
+7. Implementing the JWT Service
+============================================================
+The JWT service centralizes all logic for:
+- Creating tokens.
+- Parsing tokens.
+- Extracting claims.
+- Validating tokens.
+
+7.1 Secret key handling
+- Typically, you:
+  - Store the secret as a configuration property (e.g., in `application.yml` or environment variable).
+  - Base64-decode it and create an HmacSHA256 key object.
+- Reasons for decoding:
+  - JJWT expects a `Key` object, often constructed from a byte[] derived from the base64 secret.
+
+7.2 Core methods (conceptual)
+- `String extractUsername(String token)`
+  - Parses the token and returns the `sub` claim.
+
+- `<T> T extractClaim(String token, Function<Claims, T> claimsResolver)`
+  - Generic method to parse the token and let you extract any claim.
+
+- `String generateToken(UserDetails userDetails)`
+  - Optionally call an overloaded version that accepts extra claims.
+  - Steps:
+    - Set subject to user’s username (email).
+    - Add issue date (`iat`) and expiration (`exp`).
+    - Sign with the secret key and algorithm.
+
+- `boolean isTokenValid(String token, UserDetails userDetails)`
+  - Check that:
+    - The username from the token matches the user’s username.
+    - The token is not expired.
+
+- `boolean isTokenExpired(String token)`
+  - Extract the `exp` claim and compare it to the current time.
+
+7.3 Flow when generating a token after authentication
+1) User is authenticated (e.g., via AuthenticationManager for email + password).
+2) You call `jwtService.generateToken(user)`.
+3) Return the token to the client inside an `AuthenticationResponse` object.
+4) Client stores the token and uses it for future calls.
+
+============================================================
+8. Implementing the JWT Authentication Filter
+============================================================
+Purpose of this filter:
+- Intercept every HTTP request once.
+- Extract and validate the JWT from the `Authorization` header.
+- If valid, create an Authentication object and put it into the SecurityContext.
+
+8.1 High-level algorithm
+For each request:
+1) Check if the request path is part of a whitelist (e.g., `/api/v1/auth/**`).
+   - If so, skip JWT validation and continue the filter chain.
+
+2) Read the `Authorization` header.
+   - If missing or not starting with `Bearer `, skip and continue.
+
+3) Extract the token (substring after `Bearer `).
+
+4) Use `jwtService.extractUsername(token)` to get the username (email).
+
+5) If username is not null and SecurityContext has no Authentication yet:
+   - Load the user from the database using `UserRepository` or `UserDetailsService`.
+   - Call `jwtService.isTokenValid(token, userDetails)`.
+
+6) If the token is valid:
+   - Create a `UsernamePasswordAuthenticationToken` with:
+     - Principal: userDetails
+     - Credentials: null (since we only care about identity here)
+     - Authorities: userDetails.getAuthorities()
+   - Set details from the request if desired.
+   - Set this Authentication object in `SecurityContextHolder.getContext().setAuthentication(authentication)`.
+
+7) Continue the filter chain.
+
+8.2 Why add the filter before UsernamePasswordAuthenticationFilter?
+- Spring Security normally uses `UsernamePasswordAuthenticationFilter` to handle form login / basic auth.
+- By inserting your JWT filter before it, you:
+  - Give JWT-based authentication a chance to run first.
+  - Ensure that if a valid JWT is present, the user is already authenticated before other filters run.
+
+============================================================
+9. Security Configuration (SecurityFilterChain & Beans)
+============================================================
+9.1 SecurityFilterChain
+Typical responsibilities:
+- Disable CSRF for stateless REST APIs.
+- Set session management to STATELESS.
+- Configure authorization rules (which URLs are public, which require auth).
+- Register the AuthenticationProvider.
+- Insert the JWT filter before UsernamePasswordAuthenticationFilter.
+
+Key decisions:
+- CSRF:
+  - For browser-based apps with sessions, CSRF protection is important.
+  - For pure JWT-based APIs (no cookies, tokens in headers), CSRF is usually disabled.
+
+- SessionCreationPolicy.STATELESS:
+  - Tells Spring Security not to create or use HTTP sessions for security context.
+  - Each request must carry its own authentication (JWT).
+
+- Whitelisting endpoints:
+  - For example, `/api/v1/auth/**` is public (register and authenticate).
+  - Everything else requires authentication.
+
+9.2 AuthenticationProvider and AuthenticationManager
+- DAO AuthenticationProvider:
+  - Uses your `UserDetailsService` to load users.
+  - Uses your `PasswordEncoder` to verify passwords.
+
+- AuthenticationManager:
+  - Calls the provider when you attempt to authenticate with username/password (e.g., in AuthenticationService).
+
+9.3 PasswordEncoder
+- Use a `BCryptPasswordEncoder` (or another strong encoder).
+- Always encode passwords before saving them to the database.
+
+============================================================
+10. Authentication & Registration Flow (Controller & Service)
+============================================================
+10.1 Data Transfer Objects (DTOs)
+- `RegisterRequest`
+  - Fields: firstname, lastname, email, password.
+  - Used as the request body for the register endpoint.
+
+- `AuthenticationRequest`
+  - Fields: email, password.
+  - Used as the request body for the authenticate endpoint.
+
+- `AuthenticationResponse`
+  - Field: token (String) – the JWT returned to the client.
+
+10.2 AuthenticationController
+Typical endpoints:
+- `POST /api/v1/auth/register`
+  - Body: RegisterRequest.
+  - Action: call AuthenticationService.register(request).
+  - Response: AuthenticationResponse with a JWT.
+
+- `POST /api/v1/auth/authenticate`
+  - Body: AuthenticationRequest.
+  - Action: call AuthenticationService.authenticate(request).
+  - Response: AuthenticationResponse with a JWT.
+
+10.3 AuthenticationService logic
+- `register(RegisterRequest request)`
+  - Build a new User entity from the request.
+  - Encode the password with PasswordEncoder.
+  - Assign a default role (e.g., Role.USER).
+  - Save the user via UserRepository.
+  - Generate a JWT using jwtService.generateToken(user).
+  - Return AuthenticationResponse containing the token.
+
+- `authenticate(AuthenticationRequest request)`
+  - Use AuthenticationManager to authenticate with email and password:
+    - Create a UsernamePasswordAuthenticationToken.
+    - If authentication fails, Spring throws an exception.
+  - If successful, load the user from the database.
+  - Generate a JWT using jwtService.generateToken(user).
+  - Return AuthenticationResponse containing the token.
+
+10.4 Secured endpoints
+- Example: `GET /api/v1/demo-controller`
+  - Protected by Spring Security; requires a valid JWT.
+  - When accessed without a token, returns 403 or 401 depending on configuration.
+  - When accessed with a valid Bearer token, returns the business data.
+
+============================================================
+11. Testing the Flow with Postman
+============================================================
+Typical steps:
+1) Test registration:
+   - POST `/api/v1/auth/register` with JSON body containing firstname, lastname, email, password.
+   - Expect a 200 OK response with a JWT in the response body.
+
+2) Use the returned JWT:
+   - Copy the token.
+   - In Postman, set the `Authorization` header to `Bearer <token>` for protected endpoints.
+
+3) Call a secured endpoint:
+   - GET `/api/v1/demo-controller` (or similar secured path).
+   - Without the token: expect 403/401.
+   - With the token: expect 200 OK and proper response.
+
+4) Test wrong password or unknown user:
+   - POST `/api/v1/auth/authenticate` with incorrect credentials.
+   - Expect an error (e.g., 403 Forbidden or 401 Unauthorized).
+
+============================================================
+12. Common Pitfalls and Debugging Tips
+============================================================
+- Token not starting with "Bearer ":
+  - The filter usually checks `header.startsWith("Bearer ")`.
+  - Make sure the header is exactly `Authorization: Bearer <token>`.
+
+- Using the wrong secret key:
+  - If the key used for signing and verifying are not the same, validation fails.
+  - Store the secret in one place and inject it consistently.
+
+- Token expired:
+  - If `exp` is in the past, `isTokenValid` should reject the token.
+  - When debugging, decode the token (e.g., using jwt.io) to inspect `exp`.
+
+- User deleted or role changed:
+  - Even if the token is valid syntactically, you should check the user still exists in the DB.
+  - This is why the filter loads the user from the database before building Authentication.
+
+- Missing `@Configuration` or `@EnableWebSecurity`:
+  - Without these annotations, your SecurityConfig may not be picked up.
+
+- Forgetting to disable CSRF for APIs:
+  - If CSRF remains enabled but you are not using cookies and forms, you may get 403 errors on POST/PUT/DELETE.
+
+============================================================
+13. Next Steps and Extensions
+============================================================
+Once you understand and reproduce the tutorial, consider extending it with:
+
+- Refresh tokens:
+  - Short-lived access token, long-lived refresh token.
+  - Endpoint to issue a new access token using a valid refresh token.
+
+- Token revocation:
+  - Store issued tokens in a table.
+  - Add a `revoked` or `expired` flag.
+  - On each request, in addition to validating the signature, check if the token is still active in the DB.
+
+- Role-based access control (RBAC):
+  - Add more roles like ADMIN.
+  - Use annotations like `@PreAuthorize("hasRole('ADMIN')")` on controller methods.
+
+- CORS configuration:
+  - If your frontend runs on a different origin, configure allowed origins, methods, and headers.
+
+- Logging and monitoring:
+  - Log authentication attempts and failures.
+  - Monitor for suspicious behavior (e.g., many failed logins).
+
+If you walk through this file while watching the video and then build the application yourself, you will gain a solid, practical understanding of Spring Boot 3, Spring Security 6, and JWT-based authentication and authorization.

@@ -1,0 +1,470 @@
+LOGIN FLOW – SPRING SECURITY DEMO
+================================
+
+This document explains, step by step and in detail, how the login flow is implemented in this project. It covers:
+
+1. High-level overview of authentication in this project
+2. User registration (how user accounts are created)
+3. The domain model for users and roles
+4. How Spring Security is configured (SecurityConfig)
+5. How form-based login works end-to-end
+6. How login errors are handled on the frontend
+7. How JWT support fits in (for APIs)
+8. Which endpoints are protected and which are public
+9. Where configuration (DB, secret key, etc.) is defined
+
+
+1. HIGH-LEVEL OVERVIEW
+----------------------
+
+This project uses **two complementary authentication mechanisms**:
+
+- **Form login (session-based)** for browser users
+  - Custom login page: `/login.html`
+  - Login processing URL: `POST /login`
+  - On success, user is redirected to `/home.html`
+  - Spring maintains the user’s authentication in the **HTTP session**.
+
+- **JWT (token-based)** for APIs
+  - JWTs are created by the backend using `JwtService`.
+  - A custom filter `JwtAuthenticationFilter` checks the `Authorization: Bearer <token>` header.
+  - JWT is used mainly for API endpoints (e.g., `/api/users/**`) while the browser session is used for views.
+
+Today, the **primary login that the user sees** is the **Spring Security form login**, using your custom HTML login page.
+
+
+2. USER REGISTRATION (ACCOUNT CREATION)
+---------------------------------------
+
+Before a user can log in, their account must exist in the database. This is done through the **registration flow**.
+
+### 2.1. Frontend: `register.html` and JavaScript
+
+- File: `src/main/resources/static/register.html`
+- The registration page has a form (without `action`, handled by JavaScript):
+  - Fields:
+    - `fullName` (currently not persisted in the User entity, but included in the DTO)
+    - `email`
+    - `password`
+    - `role` (dropdown with values `USER` or `ADMIN`)
+- JavaScript file: `src/main/resources/static/js/app.js`
+  - On `DOMContentLoaded`, it finds `#registerForm`.
+  - On submit, it prevents default browser submission and sends a JSON POST request:
+    - URL: `POST /api/auth/register`
+    - Body (JSON): `{ fullName, email, password, role }`
+  - It writes the backend response (status + body text) into the `<pre id="registerResult">` block.
+
+### 2.2. Backend: `AuthController` and `AuthService`
+
+- File: `src/main/java/com/cms/securityImpl/controller/AuthController.java`
+  - Annotated with `@RestController`, `@RequestMapping("/api/auth")`, `@CrossOrigin`.
+  - Registration endpoint:
+    - `POST /api/auth/register`
+    - Accepts a JSON body mapped to `RegisterRequest`.
+    - Uses `@Valid` to trigger validation (if constraints are added on DTO fields in the future).
+    - Delegates to `authService.registerUser(request)`.
+    - Returns `200 OK` with message `"User registered successfully"`.
+
+- DTO: `RegisterRequest`
+  - File: `src/main/java/com/cms/securityImpl/dto/RegisterRequest.java`
+  - Fields:
+    - `fullName` (String)
+    - `email` (String)
+    - `password` (String)
+    - `role` (enum `Role`)
+
+- Service: `AuthService`
+  - File: `src/main/java/com/cms/securityImpl/service/AuthService.java`
+  - Method: `public void registerUser(RegisterRequest request)`
+    - Checks if email already exists:
+      - Uses `userRepository.existsByEmail(request.getEmail())`.
+      - If true, throws `IllegalArgumentException("Email already exists")`.
+    - Chooses role:
+      - If `request.getRole()` is non-null, uses that.
+      - Otherwise defaults to `Role.USER`.
+    - Creates a new `User` entity:
+      - `email` set from request.
+      - `password` **encoded** using `PasswordEncoder` (BCrypt).
+      - `role` set as above.
+    - Persists user with `userRepository.save(user)`.
+
+### 2.3. Persistence: `UserRepository` and database config
+
+- Repository: `UserRepository`
+  - File: `src/main/java/com/cms/securityImpl/repository/UserRepository.java`
+  - Extends `JpaRepository<User, Long>`.
+  - Custom methods:
+    - `Optional<User> findByEmail(String email)`
+    - `Boolean existsByEmail(String email)`
+
+- Database configuration: `application.properties`
+  - File: `src/main/resources/application.properties`
+  - Important lines:
+    - `spring.datasource.url=jdbc:postgresql://localhost:5432/Security_db`
+    - `spring.datasource.username=postgres`
+    - `spring.datasource.password=1234`
+    - `spring.jpa.hibernate.ddl-auto=update` (schema auto-update)
+    - `spring.jpa.show-sql=true` (logs SQL)
+
+
+3. USER AND ROLE MODEL (DOMAIN OBJECTS)
+---------------------------------------
+
+### 3.1. Role enum
+
+- File: `src/main/java/com/cms/securityImpl/entity/Role.java`
+- Enum values:
+  - `ADMIN`
+  - `USER`
+
+These are used to differentiate admin users from normal users.
+
+### 3.2. User entity implementing UserDetails
+
+- File: `src/main/java/com/cms/securityImpl/entity/User.java`
+- Annotated with `@Entity`, `@Table(name = "user_tb")`.
+- Fields:
+  - `id` – primary key, `@GeneratedValue(strategy = GenerationType.IDENTITY)`
+  - `email` – unique, non-null (`@Column(unique = true, nullable = false)`)
+  - `password` – hashed password (`@Column(nullable = false)`)
+  - `role` – enum `Role`, stored as string (`@Enumerated(EnumType.STRING)`, `@Column(nullable = false)`)
+- Implements `org.springframework.security.core.userdetails.UserDetails`:
+  - `getAuthorities()`
+    - Returns a single authority: `ROLE_` + `role.name()`.
+    - Example:
+      - If `role = Role.ADMIN`, authority will be `ROLE_ADMIN`.
+      - If `role = Role.USER`, authority will be `ROLE_USER`.
+  - `getUsername()` returns `email`.
+  - The account status methods (`isAccountNonExpired`, `isAccountNonLocked`, `isCredentialsNonExpired`, `isEnabled`) all return `true`.
+
+This is key: **email is treated as the username** within Spring Security.
+
+
+4. SPRING SECURITY CONFIGURATION (`SecurityConfig`)
+--------------------------------------------------
+
+- File: `src/main/java/com/cms/securityImpl/config/SecurityConfig.java`
+- Annotations:
+  - `@Configuration`
+  - `@EnableWebSecurity`
+  - `@EnableMethodSecurity`
+  - `@RequiredArgsConstructor`
+- Constructor-injected dependencies:
+  - `UserDetailsService userDetailsService` – implementation is `CustomUserDetailService`.
+  - `JwtAuthenticationFilter jwtFilter` – for JWT-based authentication.
+
+### 4.1. PasswordEncoder bean
+
+```java
+@Bean
+public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();
+}
+```
+
+- Uses BCrypt to hash passwords.
+- This same encoder is used when registering users and when verifying passwords during login.
+
+### 4.2. AuthenticationProvider bean (DaoAuthenticationProvider)
+
+```java
+@Bean
+public AuthenticationProvider authenticationProvider() {
+    DaoAuthenticationProvider provider = new DaoAuthenticationProvider();
+    provider.setUserDetailsService(userDetailsService);
+    provider.setPasswordEncoder(passwordEncoder());
+    return provider;
+}
+```
+
+- Tells Spring Security to authenticate using:
+  - The custom `UserDetailsService` (loads user by email from DB).
+  - The BCrypt `PasswordEncoder` for verifying credentials.
+
+### 4.3. AuthenticationManager bean
+
+```java
+@Bean
+public AuthenticationManager authenticationManager(AuthenticationConfiguration config) throws Exception {
+    return config.getAuthenticationManager();
+}
+```
+
+- Exposes Spring’s `AuthenticationManager` as a bean.
+- This is used by `AuthService.login(...)` when generating JWTs.
+- It also backs the default `UsernamePasswordAuthenticationFilter` used by form login.
+
+### 4.4. SecurityFilterChain bean
+
+```java
+@Bean
+public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    http
+        .csrf(csrf -> csrf.disable())
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers(
+                "/api/auth/**",   // register + refresh-token (and future auth endpoints)
+                "/",              // landing page
+                "/index.html",
+                "/login.html",
+                "/register.html",
+                "/css/**",
+                "/js/**"
+            ).permitAll()
+            .anyRequest().authenticated()
+        )
+        .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED))
+        .authenticationProvider(authenticationProvider())
+        .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
+        .formLogin(form -> form
+            .loginPage("/login.html")
+            .loginProcessingUrl("/login")
+            .defaultSuccessUrl("/home.html", true)
+            .permitAll()
+        );
+
+    return http.build();
+}
+```
+
+Key points:
+
+1. **CSRF disabled**:
+   - `csrf(csrf -> csrf.disable())`
+   - Simplifies API testing; in production, you would normally keep CSRF enabled for form logins.
+
+2. **Endpoint authorization**:
+   - `.requestMatchers("/api/auth/**", "/", "/index.html", "/login.html", "/register.html", "/css/**", "/js/**").permitAll()`
+     - These paths are public (no authentication required).
+   - `.anyRequest().authenticated()`
+     - Everything else requires authentication.
+     - This includes `/home.html` and API endpoints like `/api/users/me`.
+
+3. **Session management**:
+   - `SessionCreationPolicy.IF_REQUIRED`
+   - Allows Spring to create an HTTP session **only if needed** (suitable for form login).
+
+4. **Authentication provider**:
+   - `authenticationProvider(authenticationProvider())` registers the DAO provider described above.
+
+5. **JWT filter integration**:
+   - `addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)`
+   - For each request, before the standard username/password filter, your `JwtAuthenticationFilter` runs.
+
+6. **Form login configuration**:
+   - `loginPage("/login.html")` – custom login page instead of Spring’s default `/login` HTML.
+   - `loginProcessingUrl("/login")` – the form’s POST action.
+   - `defaultSuccessUrl("/home.html", true)` – after successful login, always redirect to `/home.html`.
+   - `permitAll()` – allows anyone to see the login page and submit credentials.
+
+
+5. FORM-BASED LOGIN FLOW (END-TO-END)
+-------------------------------------
+
+This is the core of the "default" login that the user experiences.
+
+### 5.1. Login page HTML (`login.html`)
+
+- File: `src/main/resources/static/login.html`
+- Important parts:
+  - Form:
+    - `method="post"`
+    - `action="/login"` (matches `loginProcessingUrl` in `SecurityConfig`)
+    - Input fields:
+      - `<input type="email" id="email" name="username" ...>`
+      - `<input type="password" id="password" name="password" ...>`
+    - Note: The `name` attribute for email is **`username`** because Spring’s default `UsernamePasswordAuthenticationFilter` expects parameters `username` and `password`.
+      - Internally, this value is treated as the username, and `CustomUserDetailService` uses that to look up a user by **email**.
+  - An error banner placeholder:
+    - `<div class="alert error" data-login-error style="display:none;"></div>`
+
+### 5.2. Request handling by Spring Security
+
+1. The browser submits `POST /login` with `username=<email>&password=<password>`.
+2. This request is intercepted by Spring Security’s `UsernamePasswordAuthenticationFilter` (because of `loginProcessingUrl("/login")`).
+3. The filter builds a `UsernamePasswordAuthenticationToken` with:
+   - principal: the `username` parameter (your email),
+   - credentials: the `password` parameter.
+4. It passes this token to the **AuthenticationManager**, which in turn delegates to the configured **AuthenticationProvider** (DaoAuthenticationProvider).
+5. `DaoAuthenticationProvider` calls your `UserDetailsService` (see below) to load user details.
+
+### 5.3. Loading user details (`CustomUserDetailService`)
+
+- File: `src/main/java/com/cms/securityImpl/service/CustomUserDetailService.java`
+- It implements `UserDetailsService`:
+
+  - `loadUserByUsername(String email)`:
+    - Calls `userRepository.findByEmail(email)`.
+    - If user not found, throws `UsernameNotFoundException("User not found: " + email)`.
+    - If user found, returns the `User` entity (which implements `UserDetails`).
+
+The `User` entity contains the encoded password and role-based authorities.
+
+### 5.4. Password verification and successful authentication
+
+- `DaoAuthenticationProvider` uses `passwordEncoder.matches(rawPassword, encodedPasswordFromUser)`.
+  - `rawPassword` is from the login form.
+  - `encodedPasswordFromUser` is stored in the DB when the user registered.
+- If the password matches and the account is enabled, an **authenticated** `Authentication` object is created.
+- Spring Security stores this `Authentication` in the **SecurityContext**, and because of `SessionCreationPolicy.IF_REQUIRED`, it also stores it in the **HTTP session**.
+
+### 5.5. Redirect on success and failure
+
+- Success:
+  - Configured via `.defaultSuccessUrl("/home.html", true)` in `SecurityConfig`.
+  - After successful authentication, Spring redirects the user to `/home.html`.
+
+- Failure:
+  - By default, Spring will redirect back to the login page with `?error` appended.
+  - In this project, that means a redirect to `/login.html?error`.
+
+
+6. LOGIN ERROR HANDLING ON THE FRONTEND
+---------------------------------------
+
+- File: `src/main/resources/static/js/app.js`
+- Logic for login error banner:
+
+```js
+const loginErrorBanner = document.querySelector("[data-login-error]");
+if (loginErrorBanner && window.location.search.includes("error")) {
+  loginErrorBanner.textContent = "Invalid email or password. Please try again.";
+  loginErrorBanner.style.display = "block";
+}
+```
+
+- When Spring redirects to `/login.html?error`, the query string contains `error`.
+- On page load, the script finds the `<div data-login-error>` element and, if `?error` is present, shows a friendly error message.
+
+This ties Spring Security’s default error mechanism (`?error`) to a custom UI.
+
+
+7. JWT SUPPORT AND HOW IT RELATES TO LOGIN
+------------------------------------------
+
+Although the primary login used by the browser is form-based, this project also defines JWT support.
+
+### 7.1. JwtService
+
+- File: `src/main/java/com/cms/securityImpl/service/JwtService.java`
+- Key fields (injected from `application.properties`):
+  - `security.jwt.secret-key`
+  - `security.jwt.expiration-time` (for access tokens)
+  - `security.jwt.refresh-expiration` (for refresh tokens)
+- Main responsibilities:
+  - `generateAccessToken(Authentication authentication)`
+    - Converts the `Authentication` principal (UserDetails) to a JWT.
+    - Adds roles as a `roles` claim.
+  - `generateRefreshToken(Authentication authentication)`
+    - Creates a long-lived token with claim `tokenType = "refresh"`.
+  - `extractUsername(String token)`
+  - `isValidToken(String token, UserDetails userDetails)`
+  - `isRefreshToken(String token)`
+
+### 7.2. AuthService.login (programmatic login for tokens)
+
+- File: `src/main/java/com/cms/securityImpl/service/AuthService.java`
+- Method: `public TokenPair login(LoginRequest request)`
+  - Uses `authenticationManager.authenticate(new UsernamePasswordAuthenticationToken(request.getEmail(), request.getPassword()))` to authenticate.
+  - If successful, calls:
+    - `jwtService.generateAccessToken(authentication)`
+    - `jwtService.generateRefreshToken(authentication)`
+  - Returns a `TokenPair` (accessToken, refreshToken).
+
+- Note: The REST login endpoint (`/api/auth/login`) in `AuthController` is currently **commented out**, so form login is the main password-entry mechanism at the moment.
+
+### 7.3. JwtAuthenticationFilter
+
+- File: `src/main/java/com/cms/securityImpl/filter/JwtAuthenticationFilter.java`
+- Registered in the filter chain **before** `UsernamePasswordAuthenticationFilter`.
+- Key behavior:
+  - Skips filtering for paths under `/api/auth/` (registration, refresh, etc.).
+  - For other requests:
+    - Reads `Authorization` header.
+    - If header starts with `Bearer `, extracts the JWT.
+    - Uses `jwtService.extractUsername(jwt)` to get the email.
+    - Loads the user via `userDetailsService`.
+    - Validates the token with `jwtService.isValidToken(jwt, userDetails)`.
+    - If valid, creates a `UsernamePasswordAuthenticationToken` with the user’s authorities and sets it into `SecurityContextHolder`.
+
+This allows API calls to authenticate via JWT instead of the session.
+
+
+8. WHICH ENDPOINTS ARE PROTECTED
+--------------------------------
+
+From `SecurityConfig.securityFilterChain`:
+
+- **Public endpoints** (no authentication required):
+  - `/api/auth/**` (registration, refresh-token, and future auth endpoints)
+  - `/` (landing page)
+  - `/index.html` (landing UI)
+  - `/login.html` (login page UI)
+  - `/register.html` (registration page UI)
+  - `/css/**` (static styles)
+  - `/js/**` (static JavaScript)
+
+- **Protected endpoints** (authentication required):
+  - `/home.html` (home/dashboard page)
+  - `/api/users/**` (e.g., `/api/users/me` – current user info)
+  - Any other path not explicitly listed as public.
+
+Once the user logs in via form login, a session is created and that session is used to access protected pages. For API calls, a JWT in the `Authorization` header can also be used.
+
+
+9. CONFIGURATION / BOOTSTRAP
+----------------------------
+
+### 9.1. Application entry point
+
+- File: `src/main/java/com/cms/securityImpl/SecurityApplication.java`
+- Standard Spring Boot entry point:
+
+```java
+@SpringBootApplication
+public class SecurityApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(SecurityApplication.class, args);
+    }
+}
+```
+
+- This triggers component scanning and auto-configuration.
+- Picks up:
+  - `SecurityConfig` for security.
+  - `AuthController`, `UserController` for REST endpoints.
+  - Entities and repositories for JPA.
+
+### 9.2. JWT and DB properties
+
+- In `application.properties`:
+  - Database:
+    - `spring.datasource.url`, `spring.datasource.username`, `spring.datasource.password`.
+  - JPA:
+    - `spring.jpa.hibernate.ddl-auto=update`.
+  - JWT:
+    - `security.jwt.secret-key`
+    - `security.jwt.expiration-time`
+    - `security.jwt.access-expiration`
+    - `security.jwt.refresh-expiration`
+
+There is no Spring Boot "in-memory" default user (`spring.security.user.name` / `password`) defined here: **all users come from the database**, created via the registration flow.
+
+
+SUMMARY
+-------
+
+- **Default login experience**:
+  - Custom login page at `/login.html`.
+  - Form posts to `POST /login`, handled by Spring Security’s default username/password filter.
+  - Credentials are verified against users stored in Postgres, with BCrypt-hashed passwords.
+  - On success, user is redirected to `/home.html`, with a session-based SecurityContext.
+  - On failure, user is redirected to `/login.html?error`, and the frontend shows a friendly error banner.
+
+- **Under the hood**:
+  - `SecurityConfig` wires `UserDetailsService`, `PasswordEncoder`, `AuthenticationProvider`, `AuthenticationManager`, the form login page, and the JWT filter.
+  - `CustomUserDetailService` loads users by email from `UserRepository`.
+  - `User` implements `UserDetails`, mapping roles (`ADMIN`/`USER`) into `ROLE_ADMIN` / `ROLE_USER` authorities.
+  - JWT support exists for token-based API authentication, while the browser uses session-based form login.
+
+This is how the login mechanism is implemented and how the different pieces (frontend, backend, security configuration, database, and JWT) work together in this project.
